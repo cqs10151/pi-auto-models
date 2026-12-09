@@ -1,68 +1,72 @@
+### 1. 简洁版 `README.md`
+
+将以下内容保存为 `E:\vs\pi-auto-models\README.md`：
+
+```markdown
 # pi-auto-models
 
-A [pi](https://pi.dev) extension that provides a **pure, deterministic 4-tier model fallback chain** with automatic error recovery and manual override awareness.
+适用于 **Pi Coding Agent**（`@earendil-works/pi-coding-agent`）的 4 槽位模型自动降级与续跑扩展。
 
-When your active model hits rate limits (429), server overloads (500/502/503/529), or stream errors, it automatically switches to the next configured fallback model and triggers a retry.
+当主模型遇到限流（429）、服务端异常（5xx）或特定不可用状态时，插件会在 Pi 内置重试与原生压缩流程彻底结束后安全接管，自动切换至下一个兼容槽位并清理失败残骸后继续当前任务。
 
-## Features
+## 核心特性
 
-- **4-Tier Fallback Chain** — sequentially downgrades through 4 configured model slots (`M1 -> M2 -> M3 -> M4 -> M1...`).
-- **Auto Error Recovery & Retry** — intercepts HTTP errors (400, 429, 5xx) and stream failures, automatically switching slots and retrying seamlessly after a brief debounce.
-- **Intent-Aware Manual Override** — manually switching to an external model won't disrupt your saved fallback state; user interrupts (Cancel/Abort) are safely ignored without triggering false-positive fallbacks.
-- **Interactive `/auto-model` TUI** — search and configure each slot's provider, model, and thinking level with instant fuzzy search.
+- **4 槽位降级链（M1 → M4）**：通过 `/auto-model` 交互式配置 `Primary` 与 3 级 `Fallback` 槽位及各自的 `thinking` 级别，配置自动持久化至 `~/.pi/agent/auto-model.json`。
+- **顺应 Pi 原生生命周期**：仅在 `agent_settled` 阶段执行切换决策，不与 Pi 内置指数退避重试及自动压缩竞争。
+- **智能错误分类与能力预检**：
+  - `401 / 403` 鉴权失败或用户主动中断：直接停止，不盲目切换。
+  - `429 / 5xx` 等瞬时故障：按槽位顺推切换，尊重服务端 `Retry-After` 响应头并自动续跑。
+  - **上下文超限**：仅切换至 `contextWindow` 严格更大的槽位；若无更大窗口则熔断并提示执行 `/compact`。
+  - **多模态感知**：当对话上下文包含图片时，自动跳过仅支持纯文本的槽位。
+  - `402` / 额度耗尽：跳过同一 Provider 下的其他模型，避免同渠道连坐。
+  - **单轮熔断防死循环**：记录本轮已失败槽位，所有可用槽位试错完毕后自动熔断停止。
+- **无痕续跑与手工优先**：
+  - 使用 `pi.sendMessage(..., { triggerTurn: true })` 自动续跑，并在 `context` 阶段自动剔除上一轮失败的错误消息残骸。
+  - 支持随时使用 `/model` 手工切到任意外部模型，底部状态栏实时显示 `⚡ [M1..M4]` 或 `⚡ [Manual]`，手动切模型会立即取消待发的自动续跑。
 
-## Install
+## 安装
 
-```bash
-pi install npm:pi-auto-models
-```
-
-Or install from git:
-
-```bash
-pi install git:github.com/Fatpandac/pi-auto-models
-```
-
-Try it for one run without installing:
+### 通过 GitHub 安装（推荐）
 
 ```bash
-pi -e npm:pi-auto-models
+pi install git:github.com/cqs10151/pi-auto-models
 ```
 
-## Commands
+### 本地开发安装
 
-| Command | Description |
-|---------|-------------|
-| `/auto-model` | Open interactive TUI to configure the 4-tier fallback chain |
+```bash
+pi install E:\vs\pi-auto-models
+```
 
-## Configuration
+安装后重启 Pi，或在 Pi 中执行 `/reload` 即可生效。
 
-`/auto-model` saves your configuration to `~/.pi/agent/auto-model.json`:
+## 使用方法
+
+1. 在 Pi 中运行命令：
+   ```text
+   /auto-model
+   ```
+2. 依次选择槽位（Model 1 ~ Model 4）、对应模型（支持输入关键词过滤或清空槽位）以及 Thinking Level。
+3. 正常使用 Pi 对话即可：
+   - 底部状态栏显示 `⚡ [M1] <模型名>` 表示当前处于主槽位。
+   - 发生故障自动降级后，状态栏会切换为 `⚡ [M2..M4] <模型名>` 并自动继续回复。
+   - 如需临时改用其他模型，直接用 `/model` 切换，状态栏会变为 `⚡ [Manual] <模型名>`。
+
+## 配置文件
+
+槽位配置保存在 `~/.pi/agent/auto-model.json`（由插件自动管理）：
 
 ```json
 {
   "models": [
-    { "provider": "opencode", "model": "deepseek-v4-flash-free", "thinking": "high" },
-    { "provider": "cloudflare-workers-ai", "model": "@cf/zai-org/glm-4.7-flash", "thinking": "off" },
-    { "provider": "nvidia", "model": "stepfun-ai/step-3.7-flash", "thinking": "off" },
-    { "provider": "openrouter", "model": "openrouter/free", "thinking": "off" }
+    { "provider": "tencent-tokenhub", "model": "kimi-k3.1-pro", "thinking": "high" },
+    { "provider": "tencent-tokenhub", "model": "glm-5.3-flash", "thinking": "medium" },
+    { "provider": "antling", "model": "Ling-3.2-flash", "thinking": "high" },
+    null
   ]
 }
 ```
 
-### Defaults (used when config file is absent)
+## License
 
-| Slot | Provider | Model | Thinking |
-|------|----------|-------|----------|
-| **M1 (Primary)** | `opencode` | `deepseek-v4-flash-free` | `high` |
-| **M2 (Fallback 1)** | `cloudflare-workers-ai` | `@cf/zai-org/glm-4.7-flash` | `off` |
-| **M3 (Fallback 2)** | `nvidia` | `stepfun-ai/step-3.7-flash` | `off` |
-| **M4 (Fallback 3)** | `openrouter` | `openrouter/free` | `off` |
-
-Valid thinking levels: `off`, `minimal`, `low`, `medium`, `high`, `xhigh`.
-
-## How it works
-
-- **State Persistence**: Model slot configurations are saved atomically to `~/.pi/agent/auto-model.json`.
-- **Status Display**: Current active slot is displayed in pi's status bar (e.g. `⚡ [M1] deepseek-v4-flash-free` or `⚡ [Manual] <model_name>`).
-- **Auth**: Provider authentication is managed directly by pi (`auth.json`); the extension stores no credentials.
+MIT

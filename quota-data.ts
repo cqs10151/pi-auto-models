@@ -16,7 +16,7 @@ export interface ModelSlot {
 }
 
 export interface AutoModelConfig {
-  models?: ModelSlot[];
+  models?: Array<ModelSlot | null>;
 }
 
 export const MAX_SLOTS = 4;
@@ -31,15 +31,8 @@ export const VALID_THINKING_LEVELS: readonly ThinkingLevel[] = [
   "xhigh",
 ];
 
-export const DEFAULT_MODELS: ModelSlot[] = [
-  { provider: "opencode", model: "deepseek-v4-flash-free", thinking: "high" },
-  { provider: "cloudflare-workers-ai", model: "@cf/zai-org/glm-4.7-flash", thinking: "off" },
-  { provider: "nvidia", model: "stepfun-ai/step-3.7-flash", thinking: "off" },
-  { provider: "openrouter", model: "openrouter/free", thinking: "off" },
-];
-
 /**
- * 安全的原子文件写入 (加固：异常明确感知与日志记录)
+ * 安全的原子文件写入
  */
 function safeWriteJsonSync(filePath: string, data: unknown): void {
   try {
@@ -53,39 +46,51 @@ function safeWriteJsonSync(filePath: string, data: unknown): void {
   }
 }
 
+function sanitizeSlot(raw: unknown): ModelSlot | null {
+  if (!raw || typeof raw !== "object") return null;
+  const candidate = raw as Partial<ModelSlot>;
+  if (typeof candidate.provider !== "string" || typeof candidate.model !== "string") {
+    return null;
+  }
+  const provider = candidate.provider.trim();
+  const model = candidate.model.trim();
+  if (!provider || !model) return null;
+
+  const thinking: ThinkingLevel =
+    candidate.thinking && VALID_THINKING_LEVELS.includes(candidate.thinking)
+      ? candidate.thinking
+      : "off";
+
+  return { provider, model, thinking };
+}
+
 /**
- * 读取 M1~M4 槽位配置 (加固：严格固定 4 槽位，解析错误安全回退并输出警告)
+ * 读取 M1~M4 槽位配置（严格固定 4 个槽位，未配置槽位保持 null）
  */
-export function readConfig(): ModelSlot[] {
+export function readConfig(): Array<ModelSlot | null> {
+  const empty: Array<ModelSlot | null> = Array.from({ length: MAX_SLOTS }, () => null);
   try {
-    if (!existsSync(CONFIG_FILE)) return [...DEFAULT_MODELS];
+    if (!existsSync(CONFIG_FILE)) return empty;
     const raw = readFileSync(CONFIG_FILE, "utf-8");
     const cfg = JSON.parse(raw) as AutoModelConfig;
-    if (Array.isArray(cfg.models) && cfg.models.length > 0) {
-      const validModels: ModelSlot[] = cfg.models
-        .filter((m): m is ModelSlot => Boolean(m && typeof m.provider === "string" && typeof m.model === "string"))
-        .map((m) => ({
-          provider: m.provider.trim(),
-          model: m.model.trim(),
-          thinking: VALID_THINKING_LEVELS.includes(m.thinking) ? m.thinking : "off",
-        }));
+    if (!Array.isArray(cfg.models)) return empty;
 
-      while (validModels.length < MAX_SLOTS) {
-        validModels.push(DEFAULT_MODELS[validModels.length]);
-      }
-      return validModels.slice(0, MAX_SLOTS);
+    for (let i = 0; i < MAX_SLOTS; i++) {
+      empty[i] = sanitizeSlot(cfg.models[i]);
     }
-    return [...DEFAULT_MODELS];
+    return empty;
   } catch (err) {
-    console.warn("[pi-auto-models] Failed to read auto-model.json, falling back to defaults:", err);
-    return [...DEFAULT_MODELS];
+    console.warn("[pi-auto-models] Failed to read auto-model.json, falling back to empty slots:", err);
+    return empty;
   }
 }
 
 /**
  * 持久化 M1~M4 槽位配置
  */
-export function writeConfig(models: ModelSlot[]): void {
-  const sanitized = models.slice(0, MAX_SLOTS);
-  safeWriteJsonSync(CONFIG_FILE, { models: sanitized });
+export function writeConfig(models: Array<ModelSlot | null>): void {
+  const normalized: Array<ModelSlot | null> = Array.from({ length: MAX_SLOTS }, (_, i) =>
+    sanitizeSlot(models[i]),
+  );
+  safeWriteJsonSync(CONFIG_FILE, { models: normalized });
 }
