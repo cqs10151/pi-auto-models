@@ -2,6 +2,7 @@
  * Auto Model Switch Extension
  * 顺应 Pi 生命周期的 4 槽位确定性自动降级、能力预检、热重载与干净续跑插件
  * Compatible with Windows 11 & Linux
+ * - 启动保留 settings.json 主模型；Primary/Manual 遇到异常自动从 M1 -> M4 接管
  */
 
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
@@ -42,8 +43,7 @@ export default function (pi: ExtensionAPI) {
 
   // 状态机核心变量（会在 session_start / session_shutdown 彻底重置）
   let activeSlotIndex: number | null = null;
-  let lastSlotIndex: number = 0;
-  let isManualOverride: boolean = false;         // 区分“用户主动选外部模型”与“配置刷新脱离旧槽位”
+  let hasManualSelection: boolean = false;       // 仅用于状态栏区分 [Manual] 与 [Primary]，不阻塞降级
   let isPluginSwitching: boolean = false;
   let isFallbackInProgress: boolean = false;
   let retryTimer: ReturnType<typeof setTimeout> | null = null;
@@ -96,8 +96,7 @@ export default function (pi: ExtensionAPI) {
     resetPromptFailureState();
     clearSessionCaches();
     activeSlotIndex = null;
-    lastSlotIndex = 0;
-    isManualOverride = false;
+    hasManualSelection = false;
     isPluginSwitching = false;
     lastContextHadImage = false;
   }
@@ -127,9 +126,6 @@ export default function (pi: ExtensionAPI) {
     return `${provider.trim().toLowerCase()}/${modelId.trim().toLowerCase()}`;
   }
 
-  /**
-   * 从 HTTP Header 解析 Retry-After 毫秒数
-   */
   function parseRetryAfterMs(headers?: unknown): number {
     if (!headers || typeof headers !== "object") return 0;
 
@@ -161,9 +157,6 @@ export default function (pi: ExtensionAPI) {
     return 0;
   }
 
-  /**
-   * 仅从已鉴权可用模型集合 (getAvailable) 中检索，杜绝切到无 Key 的幽灵目录模型
-   */
   function findModelInRegistry(ctx: ExtensionContext, provider: string, modelId: string) {
     const pRaw = provider.trim();
     const mRaw = modelId.trim();
@@ -238,7 +231,7 @@ export default function (pi: ExtensionAPI) {
     }
 
     const label = fallbackLabel || ctx.model?.id || "None";
-    const prefix = isManualOverride ? "Manual" : "Unmapped";
+    const prefix = hasManualSelection ? "Manual" : "Primary";
     ctx.ui.setStatus("auto-model", ctx.ui.theme.fg("muted", `⚡ [${prefix}] ${label}`));
   }
 
@@ -270,8 +263,7 @@ export default function (pi: ExtensionAPI) {
     if (activeSlotIndex !== null) {
       const activeSlot = slots[activeSlotIndex];
       if (activeSlot && isSameModel(activeSlot.provider, activeSlot.model, currentProvider, currentModelId)) {
-        lastSlotIndex = activeSlotIndex;
-        isManualOverride = false;
+        hasManualSelection = false;
         updateStatusBar(ctx, activeSlotIndex);
         return;
       }
@@ -280,13 +272,12 @@ export default function (pi: ExtensionAPI) {
     const slotIdx = findSlotIndex(currentProvider, currentModelId);
     if (slotIdx !== -1) {
       activeSlotIndex = slotIdx;
-      lastSlotIndex = slotIdx;
-      isManualOverride = false;
+      hasManualSelection = false;
       updateStatusBar(ctx, slotIdx);
     } else {
       activeSlotIndex = null;
       if (userInitiated) {
-        isManualOverride = true;
+        hasManualSelection = true;
       }
       updateStatusBar(ctx, null, currentModelId);
     }
@@ -321,8 +312,7 @@ export default function (pi: ExtensionAPI) {
       if (!ok) return false;
 
       activeSlotIndex = index;
-      lastSlotIndex = index;
-      isManualOverride = false;
+      hasManualSelection = false;
       updateStatusBar(ctx, index);
 
       if (notifyMsg) {
@@ -334,9 +324,6 @@ export default function (pi: ExtensionAPI) {
     }
   }
 
-  /**
-   * 尝试对齐到第一个可用的健康主槽位（跳过冷却平台与 403/404 死链模型）
-   */
   async function alignToPrimarySlot(ctx: ExtensionContext, reason?: string): Promise<boolean> {
     for (let i = 0; i < MAX_SLOTS; i++) {
       const slot = slots[i];
@@ -358,7 +345,9 @@ export default function (pi: ExtensionAPI) {
   }
 
   /**
-   * 检查磁盘配置是否已更新，若读到半截/截断文件则保留旧配置不推进 mtime
+   * 磁盘配置热重载：
+   * - 当前已经在 M1~M4 兜底池中：热切到最新的 M1
+   * - 当前在使用 settings.json 主模型或手工模型：仅静默刷新备胎池，不强抢主模型
    */
   async function hotReloadIfChanged(ctx: ExtensionContext, reasonPrefix: string): Promise<boolean> {
     const diskMtime = getConfigMtimeMs();
@@ -366,7 +355,6 @@ export default function (pi: ExtensionAPI) {
       diskMtime <= 0 ||
       diskMtime === lastConfigMtimeMs ||
       failoverAttempts > 0 ||
-      isManualOverride ||
       isFallbackInProgress
     ) {
       return false;
@@ -377,21 +365,24 @@ export default function (pi: ExtensionAPI) {
       return false;
     }
 
+    const wasInSlotChain = activeSlotIndex !== null;
     lastConfigMtimeMs = diskMtime;
     slots = nextSlots;
     clearSessionCaches();
     resetPromptFailureState();
 
-    const aligned = await alignToPrimarySlot(ctx, reasonPrefix);
-    if (!aligned) {
+    if (wasInSlotChain) {
+      const aligned = await alignToPrimarySlot(ctx, reasonPrefix);
+      if (!aligned) {
+        syncModelStatus(ctx);
+      }
+    } else {
       syncModelStatus(ctx);
+      ctx.ui.notify("[pi-auto-models] 已热更新备用降级池 (M1~M4)，当前主模型保持不变", "info");
     }
     return true;
   }
 
-  /**
-   * 精准错误分类器
-   */
   function classifyError(
     status: number | null,
     errorMessage: string | null,
@@ -406,7 +397,6 @@ export default function (pi: ExtensionAPI) {
       return "abort";
     }
 
-    // 401 鉴权失败（整平台 Key 问题）
     if (
       status === 401 ||
       /(?:http|status|code|error)\s*[:=]?\s*401\b/i.test(msg) ||
@@ -415,7 +405,6 @@ export default function (pi: ExtensionAPI) {
       return "auth_provider";
     }
 
-    // 403 / 404 模型无权或下架（多为单模型权限/端点问题，标记死链后继续切其他槽位）
     if (
       status === 403 ||
       status === 404 ||
@@ -425,7 +414,6 @@ export default function (pi: ExtensionAPI) {
       return "model_unavailable";
     }
 
-    // 日额度/欠费级错误（明确不含 free-models-per-min 这类瞬时 RPM 限流）
     if (
       status === 402 ||
       /(?:http|status|code|error)\s*[:=]?\s*402\b/i.test(msg) ||
@@ -437,7 +425,6 @@ export default function (pi: ExtensionAPI) {
       return "quota";
     }
 
-    // 伪 200 流内也可能带着 429 / rate limit 文字，必须显式排除后再判 overflow
     const looksLikeRateLimit = /\b429\b|rate.?limit|too many requests|tokens per min|\bTPM\b|\bRPM\b/i.test(msg);
     if (
       status !== 429 &&
@@ -473,9 +460,6 @@ export default function (pi: ExtensionAPI) {
     return "transient";
   }
 
-  /**
-   * 稳妥触发续跑：若 !ctx.isIdle() 进行短暂退避等待，绝不静默丢弃
-   */
   function triggerAutoContinue(
     ctx: ExtensionContext,
     slotIndex: number,
@@ -513,7 +497,9 @@ export default function (pi: ExtensionAPI) {
   }
 
   /**
-   * 仅在 agent_settled 执行单次决策与降级
+   * 仅在 agent_settled 执行单次决策与降级：
+   * - 当前是 [Primary] / [Manual] 外部模型时，从 M1 (index 0) 开始依次接管
+   * - 当前在 M1~M4 槽位内时，从下一槽位顺推接管
    */
   async function handleSettledFailure(ctx: ExtensionContext) {
     if (isFallbackInProgress) return;
@@ -522,12 +508,6 @@ export default function (pi: ExtensionAPI) {
 
     if (kind === "abort") {
       clearRetryTimer();
-      clearCapturedRunError();
-      return;
-    }
-
-    // 用户通过 /model 显式选择了槽位之外的模型：尊重手动覆盖，不强行抢回
-    if (isManualOverride) {
       clearCapturedRunError();
       return;
     }
@@ -591,7 +571,7 @@ export default function (pi: ExtensionAPI) {
     if (kind === "auth_provider" && currentProvider) {
       markProviderExhausted(currentProvider);
       ctx.ui.notify(
-        `[pi-auto-models] ${currentProvider} 鉴权失败 (401)，已冷却该平台并尝试切换其他渠道`,
+        `[pi-auto-models] ${currentProvider} 鉴权失败 (401)，已冷却该平台并尝试切换备用池`,
         "warning",
       );
     } else if (kind === "quota" && currentProvider) {
@@ -611,6 +591,7 @@ export default function (pi: ExtensionAPI) {
 
     const requireImage = kind === "image_unsupported" || lastContextHadImage;
     const reasonText = lastErrorMessage || (lastHttpStatus ? `HTTP ${lastHttpStatus}` : "未知异常");
+    // 若当前在外部模型 ([Primary]/[Manual])，严格从 M1 (0) 开始往后切
     const startIndex = activeSlotIndex !== null ? (activeSlotIndex + 1) % MAX_SLOTS : 0;
 
     isFallbackInProgress = true;
@@ -690,16 +671,12 @@ export default function (pi: ExtensionAPI) {
     slots = readConfig();
     lastConfigMtimeMs = getConfigMtimeMs();
 
+    // 保留 settings.json 默认主模型，不强行覆盖为 M1
+    syncModelStatus(ctx);
+
     const currentIdx = findSlotIndex(ctx.model?.provider, ctx.model?.id);
     if (currentIdx !== -1 && slots[currentIdx]) {
-      syncModelStatus(ctx);
       applySlotThinkingLevel(slots[currentIdx]!);
-      return;
-    }
-
-    const aligned = await alignToPrimarySlot(ctx, "[pi-auto-models] 已加载最新主槽位");
-    if (!aligned) {
-      syncModelStatus(ctx);
     }
   });
 
@@ -717,7 +694,6 @@ export default function (pi: ExtensionAPI) {
     }
   });
 
-  // 在用户主动输入提交、Agent 尚未锁死模型之前提前检测配置热重载
   pi.on("input", async (event, ctx) => {
     if (event.source !== "extension") {
       clearRetryTimer();
@@ -814,7 +790,7 @@ export default function (pi: ExtensionAPI) {
         clearCapturedRunError();
         resetPromptFailureState();
         clearSessionCaches();
-        isManualOverride = false;
+        hasManualSelection = false;
         slots = readConfig();
         lastConfigMtimeMs = getConfigMtimeMs();
 
@@ -909,7 +885,7 @@ export default function (pi: ExtensionAPI) {
               },
             ];
 
-      // 2. 选择模型（含安全输入过滤）
+      // 2. 选择模型
       const chosenModel = await ctx.ui.custom<string | null>((tui, theme, _kb, done) => {
         let filter = "";
         const fzfMatch = (text: string, pattern: string): number => {
@@ -1087,7 +1063,7 @@ export default function (pi: ExtensionAPI) {
       thinkingDowngradedModels.delete(k);
       sessionDeadModels.delete(k);
       sessionExhaustedProviders.delete(provider.trim().toLowerCase());
-      isManualOverride = false;
+      hasManualSelection = false;
       ctx.ui.notify(`Slot ${targetIndex + 1} 已更新为 ${chosenModel} (${thinking})`, "info");
 
       if (activeSlotIndex === targetIndex || targetIndex === 0) {
