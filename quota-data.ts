@@ -1,9 +1,21 @@
 /**
- * Data layer: types & config persistence
+ * Data layer: types, cross-platform symlink/hardlink-safe persistence & mtime tracking
+ * Compatible with Windows 11 & Linux
  */
 
-import { existsSync, readFileSync, writeFileSync, mkdirSync, renameSync } from "node:fs";
-import { join, dirname } from "node:path";
+import {
+  existsSync,
+  lstatSync,
+  mkdirSync,
+  readFileSync,
+  readlinkSync,
+  realpathSync,
+  renameSync,
+  statSync,
+  unlinkSync,
+  writeFileSync,
+} from "node:fs";
+import { dirname, join, resolve } from "node:path";
 import { randomBytes } from "node:crypto";
 import { getAgentDir } from "@earendil-works/pi-coding-agent";
 
@@ -32,17 +44,64 @@ export const VALID_THINKING_LEVELS: readonly ThinkingLevel[] = [
 ];
 
 /**
- * 安全的原子文件写入
+ * 获取 auto-model.json 磁盘修改时间戳（跟随软链接读取真实目标文件）
+ */
+export function getConfigMtimeMs(): number {
+  try {
+    if (!existsSync(CONFIG_FILE)) return 0;
+    return statSync(CONFIG_FILE).mtimeMs;
+  } catch {
+    return 0;
+  }
+}
+
+/**
+ * 兼容 Win11 / Linux 软链接与硬链接的安全写入：
+ * - 软链接：解析到真实目标目录后原子替换（防止破坏软链接，也防止 Linux 跨挂载点 rename 报 EXDEV）
+ * - 硬链接：原地覆写保留 inode 映射
+ * - 异常清理：失败时自动清理残留 .tmp 文件
  */
 function safeWriteJsonSync(filePath: string, data: unknown): void {
+  const payload = JSON.stringify(data, null, 2);
+  let tempPath: string | null = null;
   try {
-    const dir = dirname(filePath);
-    mkdirSync(dir, { recursive: true });
-    const tempPath = `${filePath}.${randomBytes(4).toString("hex")}.tmp`;
-    writeFileSync(tempPath, JSON.stringify(data, null, 2), "utf-8");
-    renameSync(tempPath, filePath);
+    let targetPath = filePath;
+    let isHardLink = false;
+
+    try {
+      const lst = lstatSync(filePath);
+      if (lst.isSymbolicLink()) {
+        try {
+          targetPath = realpathSync(filePath);
+        } catch {
+          targetPath = resolve(dirname(filePath), readlinkSync(filePath));
+        }
+      } else if (lst.nlink > 1) {
+        isHardLink = true;
+      }
+    } catch {
+      // 目标文件尚不存在，按常规路径新建
+    }
+
+    mkdirSync(dirname(targetPath), { recursive: true });
+    if (isHardLink) {
+      writeFileSync(targetPath, payload, "utf-8");
+      return;
+    }
+
+    tempPath = `${targetPath}.${randomBytes(4).toString("hex")}.tmp`;
+    writeFileSync(tempPath, payload, "utf-8");
+    renameSync(tempPath, targetPath);
+    tempPath = null;
   } catch (err) {
-    console.error("[pi-auto-models] Failed to atomically write config:", err);
+    if (tempPath) {
+      try {
+        unlinkSync(tempPath);
+      } catch {
+        // 忽略临时文件清理异常
+      }
+    }
+    console.error("[pi-auto-models] Failed to write config:", err);
   }
 }
 
@@ -65,13 +124,16 @@ function sanitizeSlot(raw: unknown): ModelSlot | null {
 }
 
 /**
- * 读取 M1~M4 槽位配置（严格固定 4 个槽位，未配置槽位保持 null）
+ * 安全尝试读取配置：
+ * - 文件不存在 -> 返回全 null 的 4 槽位数组
+ * - JSON 损坏 / 外部脚本正在截断写入 -> 返回 null（调用方保留旧内存配置）
  */
-export function readConfig(): Array<ModelSlot | null> {
+export function tryReadConfig(): Array<ModelSlot | null> | null {
   const empty: Array<ModelSlot | null> = Array.from({ length: MAX_SLOTS }, () => null);
   try {
     if (!existsSync(CONFIG_FILE)) return empty;
-    const raw = readFileSync(CONFIG_FILE, "utf-8");
+    const raw = readFileSync(CONFIG_FILE, "utf-8").replace(/^\uFEFF/, "");
+    if (!raw.trim()) return null;
     const cfg = JSON.parse(raw) as AutoModelConfig;
     if (!Array.isArray(cfg.models)) return empty;
 
@@ -80,9 +142,16 @@ export function readConfig(): Array<ModelSlot | null> {
     }
     return empty;
   } catch (err) {
-    console.warn("[pi-auto-models] Failed to read auto-model.json, falling back to empty slots:", err);
-    return empty;
+    console.warn("[pi-auto-models] Transient or invalid auto-model.json read:", err);
+    return null;
   }
+}
+
+/**
+ * 读取 M1~M4 槽位配置（严格固定 4 个槽位，解析失败时兜底返回空槽位）
+ */
+export function readConfig(): Array<ModelSlot | null> {
+  return tryReadConfig() ?? Array.from({ length: MAX_SLOTS }, () => null);
 }
 
 /**
