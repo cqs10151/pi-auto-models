@@ -174,17 +174,7 @@ export default function (pi: ExtensionAPI) {
       (m: { provider: string; id: string }) =>
         m.provider.toLowerCase() === pLower && m.id.toLowerCase() === mLower,
     );
-    if (exactCI) return exactCI;
-
-    const strippedLower = mLower.replace(/:free$/i, "");
-    const withFreeLower = `${strippedLower}:free`;
-    const variant = available.find((m: { provider: string; id: string }) => {
-      if (m.provider.toLowerCase() !== pLower) return false;
-      const idLower = m.id.toLowerCase();
-      return idLower === strippedLower || idLower === withFreeLower;
-    });
-
-    return variant ?? null;
+    return exactCI ?? null;
   }
 
   function findSlotIndex(provider?: string, modelId?: string): number {
